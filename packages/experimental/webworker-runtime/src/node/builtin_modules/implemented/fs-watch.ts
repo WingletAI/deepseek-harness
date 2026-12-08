@@ -4,7 +4,7 @@ import { EventEmitter } from './events.ts'
 import { captureAsyncContext, runAtAsyncContextRoot, runWithAsyncContext } from './async_hooks.ts'
 import { basename, relative, resolve, sep } from './path.ts'
 import { requireActiveVfs } from '../../../storage/active.ts'
-import type { VfsBigIntStats, VfsMutation, VfsStats } from '../../../storage/types.ts'
+import type { VfsBigIntStats, VfsFileChange, VfsStats } from '../../../storage/types.ts'
 import { abortError } from './abort-error.ts'
 
 type PathArg = string | URL | Uint8Array
@@ -94,6 +94,32 @@ const dispatchInWatcherContext = (context: ReturnType<typeof captureAsyncContext
   runAtAsyncContextRoot(() => { runWithAsyncContext(context, callback) })
 }
 
+function watchChanges(listener: (change: VfsFileChange) => void): () => void {
+  const fs = requireActiveVfs()
+  const disposeImage = fs.subscribe((mutation) => {
+    listener({
+      path: mutation.path,
+      eventType: mutation.kind === 'write' && !mutation.entryChanged || mutation.kind === 'chmod' ? 'change' : 'rename',
+      removed: mutation.kind === 'remove',
+    })
+  })
+  const disposeHost = fs.subscribeChanges?.(listener)
+  return () => { disposeImage(); disposeHost?.() }
+}
+
+async function readWatchStats(path: string, bigint: boolean): Promise<WatchStats> {
+  const fs = requireActiveVfs()
+  if (fs.needsAsyncAccess?.(path) !== true) return statOrMissing(path, bigint)
+  try {
+    return await fs.promises.stat(path, { bigint })
+  } catch (error) {
+    if (!(error instanceof Error)) throw error
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    return missingStats(bigint)
+  }
+}
+
 /** `fs.FSWatcher` over VFS mutations. */
 export class FSWatcher extends EventEmitter {
   private readonly disposeMutation: () => void
@@ -101,10 +127,11 @@ export class FSWatcher extends EventEmitter {
   private readonly onAbort: (() => void) | undefined
   private closed = false
   private referenced: boolean
+  private directory: boolean | undefined
 
   constructor(
     private readonly target: string,
-    private readonly directory: boolean,
+    directory: boolean | Promise<boolean>,
     private readonly options: WatchOptions,
     listener?: WatchListener,
   ) {
@@ -112,17 +139,22 @@ export class FSWatcher extends EventEmitter {
     this.referenced = options.persistent ?? true
     const context = captureAsyncContext()
     if (listener !== undefined) this.on('change', listener as (...args: unknown[]) => void)
-    this.disposeMutation = requireActiveVfs().subscribe((mutation) => {
-      if (!this.matches(mutation)) return
-      const eventType = mutation.kind === 'write' && !mutation.entryChanged || mutation.kind === 'chmod'
-        ? 'change'
-        : 'rename'
-      const filename = this.filename(mutation.path)
+    this.disposeMutation = watchChanges((change) => {
+      if (!this.matches(change)) return
+      const filename = this.filename(change.path)
       queueMicrotask(() => {
         if (this.closed) return
-        dispatchInWatcherContext(context, () => { this.emit('change', eventType, filename) })
+        dispatchInWatcherContext(context, () => { this.emit('change', change.eventType, filename) })
       })
     })
+    if (typeof directory === 'boolean') this.directory = directory
+    else {
+      void directory.then((value) => { this.directory = value }, (reason: unknown) => {
+        if (this.closed) return
+        try { dispatchInWatcherContext(context, () => { this.emit('error', reason) }) }
+        finally { this.close() }
+      })
+    }
     this.signal = options.signal
     this.onAbort = options.signal === undefined ? undefined : () => { this.close() }
     if (options.signal?.aborted === true) {
@@ -132,9 +164,9 @@ export class FSWatcher extends EventEmitter {
     options.signal?.addEventListener('abort', this.onAbort as () => void, { once: true })
   }
 
-  private matches(mutation: VfsMutation): boolean {
+  private matches(mutation: VfsFileChange): boolean {
     if (mutation.path === this.target) return true
-    if (mutation.kind === 'remove' && contains(mutation.path, this.target)) return true
+    if (mutation.removed === true && contains(mutation.path, this.target)) return true
     if (!this.directory || !contains(this.target, mutation.path)) return false
     if (this.options.recursive === true) return true
     const child = relative(this.target, mutation.path)
@@ -202,8 +234,11 @@ export function watch(
     : typeof optionsOrListener === 'string' ? { encoding: optionsOrListener } : {}
   const listener = typeof optionsOrListener === 'function' ? optionsOrListener : maybeListener
   const target = asPath(path)
-  const stats = requireActiveVfs().statSync(target)
-  return new FSWatcher(target, stats.isDirectory(), options, listener)
+  const fs = requireActiveVfs()
+  const directory = fs.needsAsyncAccess?.(target) === true
+    ? fs.promises.stat(target).then(stats => stats.isDirectory())
+    : fs.statSync(target).isDirectory()
+  return new FSWatcher(target, directory, options, listener)
 }
 
 /** `fs.StatWatcher` returned from `watchFile`. */
@@ -222,12 +257,21 @@ export class StatWatcher extends EventEmitter {
     this.referenced = options.persistent ?? true
     this.interval = options.interval ?? 5007
     this.bigint = options.bigint ?? false
-    this.previous = statOrMissing(path, this.bigint)
+    const asyncAccess = requireActiveVfs().needsAsyncAccess?.(path) === true
+    this.previous = asyncAccess ? missingStats(this.bigint) : statOrMissing(path, this.bigint)
     this.context = captureAsyncContext()
-    this.disposeMutation = requireActiveVfs().subscribe((mutation) => {
+    this.disposeMutation = watchChanges((mutation) => {
       if (overlaps(path, mutation.path)) this.schedule()
     })
-    if (!this.previous.isFile() && !this.previous.isDirectory()) this.schedule(true)
+    if (asyncAccess) {
+      void readWatchStats(path, this.bigint).then((stats) => {
+        if (this.stopped) return
+        this.previous = stats
+        if (!stats.isFile() && !stats.isDirectory()) this.schedule(true)
+      }, (reason: unknown) => {
+        if (!this.stopped) dispatchInWatcherContext(this.context, () => { this.emit('error', reason) })
+      })
+    } else if (!this.previous.isFile() && !this.previous.isDirectory()) this.schedule(true)
   }
 
   private schedule(initialMissing = false): void {
@@ -235,12 +279,16 @@ export class StatWatcher extends EventEmitter {
     this.timer = setTimeout(() => {
       this.timer = undefined
       if (this.stopped) return
-      const current = statOrMissing(this.path, this.bigint)
-      const previous = this.previous
-      this.previous = current
-      if (initialMissing || statsChanged(current, previous)) {
-        dispatchInWatcherContext(this.context, () => { this.emit('change', current, previous) })
-      }
+      void readWatchStats(this.path, this.bigint).then((current) => {
+        if (this.stopped) return
+        const previous = this.previous
+        this.previous = current
+        if (initialMissing || statsChanged(current, previous)) {
+          dispatchInWatcherContext(this.context, () => { this.emit('change', current, previous) })
+        }
+      }, (reason: unknown) => {
+        if (!this.stopped) dispatchInWatcherContext(this.context, () => { this.emit('error', reason) })
+      })
     }, this.interval)
     if (!this.referenced) timerUnref(this.timer)
   }
@@ -432,7 +480,6 @@ export function watchAsync(
     throw(reason?: unknown): Promise<IteratorResult<WatchEvent>> {
       close()
       // AsyncIterator.throw forwards the caller's exact reason, including non-Error values.
-      // oxlint-disable-next-line typescript/prefer-promise-reject-errors
       return Promise.reject(reason)
     },
   }

@@ -24,7 +24,8 @@ describe('JSONL Zstandard compatibility', () => {
     expect(preferred).toBeInstanceOf(NodePrivateZstdFrameDecoder)
     for (const decoder of [preferred, new PublicZstdFrameDecoder()]) {
       try {
-        const plaintext = Array.from(decoder.decode(encoded, frames), chunk => Buffer.from(chunk))
+        const plaintext: Buffer[] = []
+        for await (const chunk of decoder.decode(encoded, frames)) plaintext.push(Buffer.from(chunk))
         expect(Buffer.concat(plaintext).toString()).toContain('"type":"turn/start"')
       } finally {
         decoder.close()

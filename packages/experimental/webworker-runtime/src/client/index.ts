@@ -56,6 +56,8 @@ export interface WorkerHostConnectOptions {
   readonly image?: string | URL
   /** Ordered data overlay URLs, resolved against the page like the base image. */
   readonly overlays?: readonly (string | URL)[]
+  /** Load source maps for client bundles. Defaults to true. */
+  readonly sourceMaps?: boolean
 }
 
 /** Inputs for the optional pre-boot filesystem-source chooser. */
@@ -150,7 +152,7 @@ export async function connectWorkerHost(worker: Worker, options?: WorkerHostConn
   // subscription keeps that from surfacing as an unhandled rejection.
   void ready.promise.catch(() => {})
   try {
-    const tunnel = new WorkerTunnel(worker)
+    const tunnel = new WorkerTunnel(worker, options?.sourceMaps)
     tunnel.init(
       new URL(options?.image ?? IMAGE_FILE_NAME, document.baseURI).href,
       (options?.overlays ?? []).map(overlay => new URL(overlay, document.baseURI).href),

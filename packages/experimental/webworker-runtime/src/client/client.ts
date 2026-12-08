@@ -180,8 +180,9 @@ export class WorkerTunnel {
   /**
    * Attach to a spawned worker and start consuming response frames.
    * @param worker - the host worker.
+   * @param sourceMaps - whether to load source maps for client bundles.
    */
-  constructor(worker: Worker) {
+  constructor(worker: Worker, private readonly sourceMaps = true) {
     this.worker = worker
     worker.addEventListener('message', (event: MessageEvent<ResponseFrame>) => {
       this.receive(event.data)
@@ -394,7 +395,10 @@ export class WorkerTunnel {
     if (!response.ok) {
       throw new Error(`web-preview tunnel: bundle ${url} failed with HTTP ${String(response.status)}`)
     }
-    const source = await localizeSourceMap(await response.text(), url, this.fetch)
+    const text = await response.text()
+    const source = this.sourceMaps
+      ? await localizeSourceMap(text, url, this.fetch)
+      : text.replace(SOURCE_MAP_TRAILER, '')
     const blob = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
     try {
       await new Promise<void>((resolve, reject) => {

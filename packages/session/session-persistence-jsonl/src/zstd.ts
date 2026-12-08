@@ -121,7 +121,7 @@ export async function decompressZstdFrame(input: Buffer): Promise<Buffer> {
   return zstdDecompressAsync(input)
 }
 
-/** Common lifecycle for interchangeable synchronous multi-frame decoders. */
+/** Common lifecycle for interchangeable multi-frame decoders. */
 export interface ZstdFrameDecoder {
   /**
    * Decode and checksum complete frames in source order. Each yielded buffer
@@ -130,7 +130,7 @@ export interface ZstdFrameDecoder {
    * @param frames - structurally complete ranges within `source`.
    * @returns one plaintext buffer per frame.
    */
-  decode(source: Buffer, frames: readonly ZstdFrameRange[]): Generator<Buffer, void, void>
+  decode(source: Buffer, frames: readonly ZstdFrameRange[]): Generator<Buffer, void, void> | AsyncGenerator<Buffer, void, void>
   /** Release decoder-owned resources; repeated calls are harmless. */
   close(): void
 }
@@ -138,7 +138,7 @@ export interface ZstdFrameDecoder {
 /**
  * Select the shared private decoder when the running Node 24/26 shape is
  * compatible, otherwise preserve correctness with the public one-shot API.
- * @returns a synchronous decoder with an implementation-independent lifecycle.
+ * @returns a decoder with an implementation-independent lifecycle.
  */
 export function createZstdFrameDecoder(): ZstdFrameDecoder {
   return NodePrivateZstdFrameDecoder.create() ?? new PublicZstdFrameDecoder()

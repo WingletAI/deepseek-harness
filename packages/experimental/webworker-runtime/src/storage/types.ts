@@ -115,9 +115,11 @@ export interface VfsDir {
 
 /** File handle returned by `open`; the roster writes, syncs, and closes. */
 export interface VfsFileHandle {
-  write(data: string | Uint8Array): Promise<{ bytesWritten: number }>
+  readonly fd?: number
+  write(data: string | Uint8Array, position?: number): Promise<{ bytesWritten: number }>
   writeFile(data: string | Uint8Array): Promise<void>
   readFile(options?: VfsReadOptions): Promise<string | Uint8Array>
+  read?(buffer: Uint8Array, offset: number, length: number, position: number | null): Promise<{ bytesRead: number }>
   truncate(length?: number): Promise<void>
   chmod(mode: number): Promise<void>
   stat(options?: VfsStatOptions): Promise<VfsStats | VfsBigIntStats>
@@ -238,8 +240,19 @@ export interface VfsMutationSink {
   flush(): Promise<void>
 }
 
+/** A watcher notification from a filesystem that owns its persisted bytes. */
+export interface VfsFileChange {
+  readonly path: string
+  readonly eventType: 'rename' | 'change'
+  readonly removed?: boolean
+}
+
 /** Synchronous filesystem used by the worker's Node compatibility modules. */
 export interface Vfs {
+  /** Whether callback/stream/descriptor consumers must use the asynchronous face at this path. */
+  needsAsyncAccess?(path: string): boolean
+  /** Notifications for host-owned paths, independent of image mutations. */
+  subscribeChanges?(listener: (change: VfsFileChange) => void): () => void
   readonly promises: {
     readFile(path: string, options?: VfsReadOptions): Promise<string | Uint8Array>
     writeFile(path: string, data: string | Uint8Array, options?: VfsWriteOptions): Promise<void>

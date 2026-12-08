@@ -6,11 +6,11 @@
  */
 import { requireActiveVfs } from '../../../storage/active.ts'
 import type {
-  Vfs, VfsBigIntStats, VfsOpenFile, VfsStatOptions, VfsStats, VfsWriteOptions,
+  Vfs, VfsBigIntStats, VfsDirent, VfsFileHandle, VfsOpenFile, VfsStatOptions, VfsStats, VfsWriteOptions,
 } from '../../../storage/types.ts'
 import { Buffer } from 'buffer'
 import { Readable, Writable } from './stream.ts'
-import { dirname } from './path.ts'
+import { dirname, join } from './path.ts'
 import { abortError } from './abort-error.ts'
 import {
   FSWatcher, StatWatcher, unwatchFile, watch, watchAsync, watchFile,
@@ -101,8 +101,29 @@ export const constants = {
   O_WRONLY: 1,
   O_RDWR: 2,
   O_CREAT: 64,
+  O_EXCL: 128,
   O_TRUNC: 512,
   O_APPEND: 1024,
+}
+
+function fileOpenFlags(flags: string | number): string {
+  if (typeof flags === 'string') return flags
+  const { O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND } = constants
+  switch (flags) {
+    case O_RDONLY: return 'r'
+    case O_RDWR: return 'r+'
+    case O_WRONLY | O_CREAT | O_TRUNC: return 'w'
+    case O_RDWR | O_CREAT | O_TRUNC: return 'w+'
+    case O_WRONLY | O_CREAT | O_EXCL:
+    case O_WRONLY | O_CREAT | O_EXCL | O_TRUNC: return 'wx'
+    case O_RDWR | O_CREAT | O_EXCL:
+    case O_RDWR | O_CREAT | O_EXCL | O_TRUNC: return 'wx+'
+    case O_WRONLY | O_CREAT | O_APPEND: return 'a'
+    case O_RDWR | O_CREAT | O_APPEND: return 'a+'
+    case O_WRONLY | O_CREAT | O_APPEND | O_EXCL: return 'ax'
+    case O_RDWR | O_CREAT | O_APPEND | O_EXCL: return 'ax+'
+    default: throw Object.assign(new Error(`EINVAL: unsupported open flags ${flags}`), { code: 'EINVAL' })
+  }
 }
 
 /**
@@ -171,6 +192,14 @@ export function stat(
   const options = typeof optionsOrCallback === 'function' ? undefined : optionsOrCallback
   const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback
   if (callback === undefined) throw new TypeError('The "callback" argument must be of type function')
+  if (vfs().needsAsyncAccess?.(asPath(path)) === true) {
+    const complete = callback
+    void vfs().promises.stat(asPath(path), options).then(
+      (result) => { complete(null, result) },
+      (error: unknown) => { complete(error as NodeJS.ErrnoException) },
+    )
+    return
+  }
   queueMicrotask(() => {
     let result: VfsStats | VfsBigIntStats
     try {
@@ -231,6 +260,13 @@ export function realpathSync(path: PathArg): string {
  * @param callback - Asynchronous completion with the canonical path or filesystem error.
  */
 export function realpath(path: PathArg, callback: (error: NodeJS.ErrnoException | null, path?: string) => void): void {
+  if (vfs().needsAsyncAccess?.(asPath(path)) === true) {
+    void vfs().promises.realpath(asPath(path)).then(
+      (result) => { callback(null, result) },
+      (error: unknown) => { callback(error as NodeJS.ErrnoException) },
+    )
+    return
+  }
   queueMicrotask(() => {
     let result: string
     try {
@@ -333,9 +369,9 @@ let nextFd = 3
  * @param mode - creation permission bits.
  * @returns the descriptor.
  */
-export function openSync(path: PathArg, flags = 'r', mode?: number): number {
+export function openSync(path: PathArg, flags: string | number = 'r', mode?: number): number {
   const target = asPath(path)
-  const file = vfs().openFileSync(target, flags, mode)
+  const file = vfs().openFileSync(target, fileOpenFlags(flags), mode)
   const fd = nextFd++
   openFiles.set(fd, { file, position: 0 })
   return fd
@@ -487,6 +523,38 @@ export function openHandleSync(path: PathArg, flags = 'r', mode?: number): FileH
   }
 }
 
+async function openAsyncHandle(path: string, flags?: string, mode?: number): Promise<FileHandle> {
+  const handle = await vfs().promises.open(path, flags, mode)
+  return {
+    fd: handle.fd ?? -1,
+    readFile: async (options) => {
+      const bytes = await handle.readFile() as Uint8Array
+      const encoding = encodingOf(options)
+      const buffer = asBuffer(bytes)
+      return encoding === undefined ? buffer : buffer.toString(encoding)
+    },
+    writeFile: (data, encoding) => handle.writeFile(typeof data === 'string' && encoding !== undefined
+      ? Buffer.from(data, encoding)
+      : data),
+    write: data => handle.write(data),
+    read: async (buffer, offset = 0, length = buffer.byteLength - offset, position = null) =>
+      ({ ...await readHandle(handle, path, buffer, offset, length, position), buffer }),
+    chmod: mode => handle.chmod(numericMode(mode)),
+    stat: options => handle.stat(options),
+    truncate: length => handle.truncate(length),
+    sync: () => handle.sync(),
+    datasync: () => handle.datasync(),
+    close: () => handle.close(),
+  }
+}
+
+function readHandle(
+  handle: VfsFileHandle, path: string, bytes: Uint8Array, offset: number, length: number, position: number | null,
+): Promise<{ bytesRead: number }> {
+  if (handle.read !== undefined) return handle.read(bytes, offset, length, position)
+  return Promise.reject(Object.assign(new Error(`ENOTSUP: positioned file read, '${path}'`), { code: 'ENOTSUP' }))
+}
+
 /** Options supported by the VFS-backed read stream. */
 export interface ReadStreamOptions {
   flags?: string
@@ -522,16 +590,25 @@ interface FileStreamState {
 /** Release the descriptor and abort listener shared by both file-stream directions. */
 function destroyFileStream(
   stream: FileStreamState,
+  handle: VfsFileHandle | undefined,
   signal: AbortSignal | undefined,
   onAbort: (() => void) | undefined,
   error: Error | null,
   callback: (error: Error | null) => void,
 ): void {
   signal?.removeEventListener('abort', onAbort as () => void)
-  if (stream.fd !== null) closeSync(stream.fd)
+  const fd = stream.fd
   stream.fd = null
   stream.pending = false
-  callback(error)
+  if (handle === undefined) {
+    if (fd !== null) closeSync(fd)
+    callback(error)
+    return
+  }
+  void handle.close().then(
+    () => { callback(error) },
+    (closeError: unknown) => { callback(error ?? closeError as Error) },
+  )
 }
 
 interface ClosableFileStream {
@@ -589,6 +666,7 @@ export class ReadStream extends Readable {
   private readonly signal: AbortSignal | undefined
   private readonly onAbort: (() => void) | undefined
   private position: number
+  private handle: VfsFileHandle | undefined
 
   constructor(path: PathArg, options: ReadStreamOptions = {}) {
     super({
@@ -616,6 +694,17 @@ export class ReadStream extends Readable {
       callback(abortError(this.signal.reason))
       return
     }
+    if (vfs().needsAsyncAccess?.(this.path) === true) {
+      void vfs().promises.open(this.path, this.flags).then((handle) => {
+        this.handle = handle
+        this.fd = handle.fd ?? -1
+        this.pending = false
+        callback()
+        this.emit('open', this.fd)
+        this.emit('ready')
+      }, (error: unknown) => { callback(error as Error) })
+      return
+    }
     // A file a lazy archive supplies opens once its archive arrived.
     const arrival = vfs().whenReadable(this.path)
     if (arrival === undefined) {
@@ -636,6 +725,13 @@ export class ReadStream extends Readable {
       return
     }
     const buffer = Buffer.allocUnsafe(remaining)
+    if (this.handle !== undefined) {
+      void readHandle(this.handle, this.path, buffer, 0, remaining, this.position).then(
+        ({ bytesRead }) => { this.pushRead(buffer, bytesRead) },
+        (error: unknown) => { this.destroy(error as Error) },
+      )
+      return
+    }
     let count: number
     try {
       count = readSync(this.fd, buffer, 0, remaining, this.position)
@@ -643,6 +739,11 @@ export class ReadStream extends Readable {
       this.destroy(error as Error)
       return
     }
+    this.pushRead(buffer, count)
+  }
+
+  private pushRead(buffer: Buffer, count: number): void {
+    if (this.destroyed) return
     if (count === 0) {
       this.push(null)
       return
@@ -653,7 +754,7 @@ export class ReadStream extends Readable {
   }
 
   override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
-    destroyFileStream(this, this.signal, this.onAbort, error, callback)
+    destroyFileStream(this, this.handle, this.signal, this.onAbort, error, callback)
   }
 
   /**
@@ -681,6 +782,9 @@ export class WriteStream extends Writable {
   private readonly signal: AbortSignal | undefined
   private readonly onAbort: (() => void) | undefined
 
+  private handle: VfsFileHandle | undefined
+  private asyncPosition: number | undefined
+
   constructor(path: PathArg, options: WriteStreamOptions = {}) {
     super({
       autoDestroy: streamAutoDestroy(options.autoClose),
@@ -707,6 +811,18 @@ export class WriteStream extends Writable {
       callback(abortError(this.signal.reason))
       return
     }
+    if (vfs().needsAsyncAccess?.(this.path) === true) {
+      void vfs().promises.open(this.path, this.flags, this.mode).then((handle) => {
+        this.handle = handle
+        this.asyncPosition = this.start
+        this.fd = handle.fd ?? -1
+        this.pending = false
+        callback()
+        this.emit('open', this.fd)
+        this.emit('ready')
+      }, (error: unknown) => { callback(error as Error) })
+      return
+    }
     let fd: number
     try {
       fd = openSync(this.path, this.flags, this.mode)
@@ -727,10 +843,18 @@ export class WriteStream extends Writable {
     encoding: BufferEncoding,
     callback: (error?: Error | null) => void,
   ): void {
+    const data = typeof chunk === 'string' ? Buffer.from(chunk, encoding) : chunk
+    if (this.handle !== undefined) {
+      void this.handle.write(data, this.asyncPosition).then(({ bytesWritten }) => {
+        if (this.asyncPosition !== undefined) this.asyncPosition += bytesWritten
+        this.bytesWritten += bytesWritten
+        callback()
+      }, (error: unknown) => { callback(error as Error) })
+      return
+    }
     try {
       const fd = this.fd
       if (fd === null) return badFileDescriptor('write')
-      const data = typeof chunk === 'string' ? Buffer.from(chunk, encoding) : chunk
       this.bytesWritten += writeSync(fd, data)
       callback()
     } catch (error) {
@@ -739,7 +863,7 @@ export class WriteStream extends Writable {
   }
 
   override _destroy(error: Error | null, callback: (error: Error | null) => void): void {
-    destroyFileStream(this, this.signal, this.onAbort, error, callback)
+    destroyFileStream(this, this.handle, this.signal, this.onAbort, error, callback)
   }
 
   /**
@@ -810,8 +934,10 @@ export function opendirSync(path: PathArg): Dir {
  */
 export const promises = {
   readFile: async (path: PathArg, options?: EncodingOption): Promise<Buffer | string> => {
-    await vfs().whenReadable(asPath(path))
-    return readFileSync(path, options)
+    const bytes = await vfs().promises.readFile(asPath(path)) as Uint8Array
+    const buffer = asBuffer(bytes)
+    const encoding = encodingOf(options)
+    return encoding === undefined ? buffer : buffer.toString(encoding)
   },
   writeFile: async (
     path: PathArg,
@@ -820,51 +946,74 @@ export const promises = {
   ): Promise<void> => {
     const flag = typeof options === 'object' && options !== null ? options.flag : undefined
     const mode = typeof options === 'object' && options !== null ? options.mode : undefined
-    if (flag !== undefined && flag.includes('x') && existsSync(path)) {
-      const error = new Error(`EEXIST: file already exists, open '${asPath(path)}'`) as Error & { code: string }
-      error.code = 'EEXIST'
-      throw error
-    }
-    if (flag !== undefined && flag.startsWith('a')) appendFileSync(path, data)
-    else writeFileSync(path, data, { ...flag === undefined ? {} : { flag }, ...mode === undefined ? {} : { mode } })
+    await vfs().promises.writeFile(asPath(path), data, {
+      ...flag === undefined ? {} : { flag },
+      ...mode === undefined ? {} : { mode },
+    })
   },
-  appendFile: async (path: PathArg, data: string | Uint8Array): Promise<void> => { appendFileSync(path, data) },
-  mkdir: async (path: PathArg, options?: { recursive?: boolean; mode?: number }): Promise<string | undefined> => mkdirSync(path, options),
-  mkdtemp: async (prefix: string): Promise<string> => mkdtempSync(prefix),
+  appendFile: (path: PathArg, data: string | Uint8Array): Promise<void> => vfs().promises.appendFile(asPath(path), data),
+  mkdir: (path: PathArg, options?: { recursive?: boolean; mode?: number }): Promise<string | undefined> =>
+    vfs().promises.mkdir(asPath(path), options),
+  mkdtemp: (prefix: string): Promise<string> => vfs().promises.mkdtemp(prefix),
   readdir: async (
     path: PathArg,
     options?: { withFileTypes?: boolean } | BufferEncoding,
-  ): Promise<string[] | Dirent[]> => readdirSync(path, options),
-  stat: async (path: PathArg, options?: VfsStatOptions): Promise<VfsStats | VfsBigIntStats> => statSync(path, options),
-  lstat: async (path: PathArg, options?: VfsStatOptions): Promise<VfsStats | VfsBigIntStats> => lstatSync(path, options),
-  realpath: async (path: PathArg): Promise<string> => realpathSync(path),
-  rm: async (path: PathArg, options?: { recursive?: boolean; force?: boolean }): Promise<void> => { rmSync(path, options) },
-  unlink: async (path: PathArg): Promise<void> => { unlinkSync(path) },
-  rename: async (from: PathArg, to: PathArg): Promise<void> => { renameSync(from, to) },
-  access: async (path: PathArg): Promise<void> => { accessSync(path) },
-  chmod: async (path: PathArg, mode: number | string): Promise<void> => { chmodSync(path, mode) },
+  ): Promise<string[] | Dirent[]> => {
+    const target = asPath(path)
+    if (typeof options !== 'object' || options === null || options.withFileTypes !== true) {
+      return vfs().promises.readdir(target)
+    }
+    const entries: VfsDirent[] = await vfs().promises.readdir(target, { withFileTypes: true })
+    return entries.map(entry => new Dirent(entry.name, target, entry.isFile()))
+  },
+  stat: (path: PathArg, options?: VfsStatOptions): Promise<VfsStats | VfsBigIntStats> => vfs().promises.stat(asPath(path), options),
+  lstat: (path: PathArg, options?: VfsStatOptions): Promise<VfsStats | VfsBigIntStats> => vfs().promises.lstat(asPath(path), options),
+  realpath: (path: PathArg): Promise<string> => vfs().promises.realpath(asPath(path)),
+  rm: (path: PathArg, options?: { recursive?: boolean; force?: boolean }): Promise<void> => vfs().promises.rm(asPath(path), options),
+  unlink: (path: PathArg): Promise<void> => vfs().promises.unlink(asPath(path)),
+  rename: (from: PathArg, to: PathArg): Promise<void> => vfs().promises.rename(asPath(from), asPath(to)),
+  access: (path: PathArg): Promise<void> => vfs().promises.access(asPath(path)),
+  chmod: (path: PathArg, mode: number | string): Promise<void> => vfs().promises.chmod(asPath(path), numericMode(mode)),
   cp: async (from: PathArg, to: PathArg): Promise<void> => {
     const source = asPath(from)
     const target = asPath(to)
-    if (statSync(source).isDirectory()) {
-      mkdirSync(target, { recursive: true })
-      for (const name of vfs().readdirSync(source)) await promises.cp(`${source}/${name}`, `${target}/${name}`)
+    if ((await promises.stat(source)).isDirectory()) {
+      await promises.mkdir(target, { recursive: true })
+      for (const name of await vfs().promises.readdir(source)) await promises.cp(`${source}/${name}`, `${target}/${name}`)
       return
     }
-    mkdirSync(dirname(target), { recursive: true })
-    await vfs().whenReadable(source)
-    writeFileSync(target, bytesOf(source))
+    await promises.mkdir(dirname(target), { recursive: true })
+    await promises.writeFile(target, await promises.readFile(source) as Buffer)
   },
   // The VFS keeps both names attached to one file identity until either name is removed.
-  link: async (from: PathArg, to: PathArg): Promise<void> => { linkSync(from, to) },
-  open: async (path: PathArg, flags?: string, mode?: number): Promise<FileHandle> => {
-    await vfs().whenReadable(asPath(path))
-    return openHandleSync(path, flags, mode)
+  link: (from: PathArg, to: PathArg): Promise<void> => vfs().promises.link(asPath(from), asPath(to)),
+  open: async (path: PathArg, flags: string | number = 'r', mode?: number): Promise<FileHandle> => {
+    const target = asPath(path)
+    const access = fileOpenFlags(flags)
+    if (vfs().needsAsyncAccess?.(target) === true) return await openAsyncHandle(target, access, mode)
+    await vfs().whenReadable(target)
+    return openHandleSync(path, access, mode)
   },
-  opendir: async (path: PathArg): Promise<Dir> => opendirSync(path),
-  truncate: async (path: PathArg, length = 0): Promise<void> => {
-    vfs().truncateSync(asPath(path), length)
+  opendir: async (path: PathArg): Promise<Dir> => {
+    const target = asPath(path)
+    if (vfs().needsAsyncAccess === undefined) return opendirSync(path)
+    const handle = await vfs().promises.opendir(target)
+    return {
+      path: handle.path,
+      async read(): Promise<Dirent | null> {
+        const entry = await handle.read()
+        if (entry === null) return null
+        const stats = await vfs().promises.lstat(join(target, entry.name))
+        return new Dirent(entry.name, target, stats.isFile())
+      },
+      close: () => handle.close(),
+      closeSync: () => { throw Object.assign(new Error(`ENOTSUP: synchronous directory close, '${target}'`), { code: 'ENOTSUP' }) },
+      async *[Symbol.asyncIterator]() {
+        for await (const entry of handle) yield new Dirent(entry.name, target, entry.isFile())
+      },
+    }
   },
+  truncate: (path: PathArg, length = 0): Promise<void> => vfs().promises.truncate(asPath(path), length),
   watch: watchAsync,
   constants,
 } satisfies Partial<Record<keyof typeof import('node:fs/promises'), unknown>>

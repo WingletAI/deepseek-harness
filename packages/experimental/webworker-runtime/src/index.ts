@@ -50,6 +50,6 @@ export { inflateImage, inflateImageStream } from './storage/image-gzip.ts'
 export { packTar, parseTar, type TarEntry } from './storage/tar.ts'
 export { requireActiveVfs, setActiveVfs } from './storage/active.ts'
 export {
-  type VfsDeferredArchive, type VfsDeferredFile, type VfsDir, type VfsDirent, type VfsEncoding, type VfsError,
-  type VfsFileHandle, type VfsReadOptions, type VfsStats, type VfsWriteOptions,
+  type Vfs, type VfsDeferredArchive, type VfsDeferredFile, type VfsDir, type VfsDirent, type VfsEncoding, type VfsError,
+  type VfsFileChange, type VfsFileHandle, type VfsReadOptions, type VfsStats, type VfsWriteOptions,
 } from './storage/types.ts'
