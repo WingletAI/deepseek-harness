@@ -33,6 +33,7 @@ export const Config: z<Config> = z.object({
  * @returns resolves after the persistence service is registered.
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
+  await JsonlSessionPersistence.assertUsableRoot(config.root)
   let service!: Fiber
   ctx.effect(function* () {
     const resources = ctx.plugin({ name: 'session-segment-resources', apply() {} })

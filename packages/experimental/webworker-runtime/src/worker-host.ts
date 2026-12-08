@@ -35,6 +35,7 @@ import { TunnelServer, type TunnelPort } from './transport/tunnel.ts'
 import { inflateImage, inflateImageStream } from './storage/image-gzip.ts'
 import { loadVfsImage, loadVfsOverlay, MemoryVfs } from './storage/memory.ts'
 import { setActiveVfs } from './storage/active.ts'
+import type { Vfs } from './storage/types.ts'
 import { setTextViewer } from './shell/process/xdg-open.ts'
 import { packPackageAssets } from './package-assets.ts'
 import {
@@ -95,6 +96,15 @@ export interface WorkerHostOptions {
   readonly image: Uint8Array | string
   /** Ordered data overlays applied after the base image and before boot. */
   readonly overlays?: readonly (Uint8Array | string)[]
+  /**
+   * Compose host-owned file backends with the populated image before boot.
+   * The image remains the module and asset source. The returned filesystem
+   * serves the Node compatibility modules and shell.
+   * @param image - The image filesystem, including overlays and lazy entries.
+   * @param root - The absolute virtual root of the assembled host.
+   * @returns The filesystem to publish to the running worker.
+   */
+  readonly mountFileSystem?: (image: Vfs, root: string) => Vfs | Promise<Vfs>
   /** Virtual root; defaults to {@link DEFAULT_ROOT}. */
   readonly root?: string
   /**
@@ -138,7 +148,7 @@ export interface WorkerHost {
   /** Dispose the tree; the tunnel keeps refusing afterwards. */
   stop(): Promise<void>
   /** Filesystem the tree reads, once {@link WorkerHost.start} mounted it. */
-  readonly vfs: MemoryVfs | undefined
+  readonly vfs: Vfs | undefined
   /** Module loader behind the Cordis module seam. */
   readonly modules: WorkerModuleLoader | undefined
 }
@@ -179,7 +189,7 @@ export function createWorkerHost(options: WorkerHostOptions): WorkerHost {
   })
   setTextViewer((path, text) => { tunnel.viewText(path, text) })
 
-  let vfs: MemoryVfs | undefined
+  let vfs: Vfs | undefined
   let modules: WorkerModuleLoader | undefined
   let context: HostContext | undefined
 
@@ -199,12 +209,11 @@ export function createWorkerHost(options: WorkerHostOptions): WorkerHost {
       for (const directory of IMAGE_EMPTY_DIRECTORIES) {
         mounted.seedDirectory(join(root, directory.replace(/\/$/, '')))
       }
-      setActiveVfs(mounted)
-      vfs = mounted
-
       const manifestPath = options.manifestPath ?? join(root, IMAGE_MANIFEST_PATH)
       const manifest = readImageManifest(mounted, manifestPath)
       deferLazyArchives(mounted, manifest, root, options.image)
+      vfs = options.mountFileSystem === undefined ? mounted : await options.mountFileSystem(mounted, root)
+      setActiveVfs(vfs)
       const staticModules: Record<string, StaticModuleFactory> = { ...options.staticModules }
       // Read at require time, not here: the table entry then answers whichever
       // global `installProcessGlobal` left in place, in this role's order.
@@ -293,7 +302,7 @@ export function createWorkerHost(options: WorkerHostOptions): WorkerHost {
       tunnel.fail(new Error('webworker host: the tree was disposed'))
       await context?.fiber.dispose()
     },
-    get vfs(): MemoryVfs | undefined {
+    get vfs(): Vfs | undefined {
       return vfs
     },
     get modules(): WorkerModuleLoader | undefined {

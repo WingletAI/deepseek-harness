@@ -2,15 +2,14 @@
  * The in-host filesystem for shell runs: {@link ShellFileSystem} straight over
  * the mounted VFS, plus the path and diagnostic helpers every program shares.
  *
- * This implementation answers from memory. A command running in its own
- * worker uses the message-backed one (`./process/child.ts`), which this one
- * serves from the host side.
+ * Commands running in their own worker use a message-backed filesystem
+ * served by this implementation on the host side.
  * @module @deepseek-ai/dsh-experimental-webworker-runtime/src/shell/fs-access
  */
 
 import { resolve } from '../module-system/posix-path.ts'
 import { requireActiveVfs } from '../storage/active.ts'
-import type { VfsError, VfsStats } from '../storage/types.ts'
+import type { VfsDirent, VfsError, VfsStats } from '../storage/types.ts'
 import type { ShellDirent, ShellFileSystem, ShellStats } from './types.ts'
 
 /**
@@ -75,48 +74,33 @@ function statsOf(stats: VfsStats): ShellStats {
  * @returns the in-host {@link ShellFileSystem}.
  */
 export function hostFileSystem(): ShellFileSystem {
-  const vfs = (): ReturnType<typeof requireActiveVfs> => requireActiveVfs()
-  const stat = (path: string): Promise<ShellStats | undefined> => {
-    try {
-      return Promise.resolve(statsOf(vfs().statSync(path) as VfsStats))
-    } catch {
-      // Absence is the answer callers branch on; every other failure mode of
-      // the in-memory backend is also "this path holds nothing readable".
-      return Promise.resolve(undefined)
-    }
-  }
-  // Several members take no await: the face is asynchronous because a process
-  // worker's filesystem is, while this backend answers from memory.
+  const fs = (): ReturnType<typeof requireActiveVfs>['promises'] => requireActiveVfs().promises
   return {
-    stat,
-    list: async (path: string): Promise<ShellDirent[]> => {
-      const names = [...vfs().readdirSync(path) as string[]].sort()
-      const entries: ShellDirent[] = []
-      for (const name of names) {
-        entries.push({ name, directory: (await stat(resolve(path, name)))?.directory ?? false })
+    stat: async (path: string): Promise<ShellStats | undefined> => {
+      try {
+        return statsOf(await fs().stat(path) as VfsStats)
+      } catch (error) {
+        const code = (error as Partial<VfsError>).code
+        if (code === 'ENOENT' || code === 'ENOTDIR') return undefined
+        throw error
       }
-      return entries
     },
-    readText: async (path: string): Promise<string> => {
-      if ((await stat(path))?.directory === true) throw filesystemError('EISDIR', 'read', path)
-      return vfs().readFileSync(path, 'utf8') as string
+    list: async (path: string): Promise<ShellDirent[]> => {
+      const entries: VfsDirent[] = await fs().readdir(path, { withFileTypes: true })
+      return entries.map(entry => ({ name: entry.name, directory: entry.isDirectory() }))
+        .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
     },
-    writeText: (path: string, text: string, append = false): Promise<void> => {
-      if (append) vfs().appendFileSync(path, text)
-      else vfs().writeFileSync(path, text)
-      return Promise.resolve()
+    readText: async (path: string): Promise<string> =>
+      await fs().readFile(path, 'utf8') as string,
+    writeText: async (path: string, text: string, append = false): Promise<void> => {
+      if (append) await fs().appendFile(path, text)
+      else await fs().writeFile(path, text)
     },
-    mkdir: (path: string, recursive: boolean): Promise<void> => {
-      vfs().mkdirSync(path, { recursive })
-      return Promise.resolve()
+    mkdir: async (path: string, recursive: boolean): Promise<void> => {
+      await fs().mkdir(path, { recursive })
     },
-    remove: (path: string, options: { recursive: boolean; force: boolean }): Promise<void> => {
-      vfs().rmSync(path, options)
-      return Promise.resolve()
-    },
-    rename: (from: string, to: string): Promise<void> => {
-      vfs().renameSync(from, to)
-      return Promise.resolve()
-    },
+    remove: (path: string, options: { recursive: boolean; force: boolean }): Promise<void> =>
+      fs().rm(path, options),
+    rename: (from: string, to: string): Promise<void> => fs().rename(from, to),
   }
 }

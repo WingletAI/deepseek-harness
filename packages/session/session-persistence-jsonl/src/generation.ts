@@ -392,12 +392,12 @@ async function startMigrationStream(
 
 async function consumeMigrationBytes(
   rows: MigratingJsonlRows,
-  chunks: Iterable<Buffer>,
+  chunks: Iterable<Buffer> | AsyncIterable<Buffer>,
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted()
   let yieldDeadline = performance.now() + MIGRATION_DECODE_YIELD_INTERVAL_MS
-  for (const bytes of chunks) {
+  for await (const bytes of chunks) {
     for (let offset = 0; offset < bytes.length; offset += MIGRATION_WORK_CHUNK_BYTES) {
       rows.write(bytes.subarray(offset, offset + MIGRATION_WORK_CHUNK_BYTES))
       if (performance.now() < yieldDeadline) continue
@@ -443,7 +443,7 @@ async function decodeStreamingMigration(
   const decoder = createZstdFrameDecoder()
   try {
     const decoded = decoder.decode(bytes, frames)
-    const first = decoded.next()
+    const first = await decoded.next()
     /* v8 ignore next -- a non-empty structural frame list yields once or throws. */
     if (first.done) throw new Error('empty or header-less Zstandard session log')
     assertIndependentHeaderFrame(first.value)
@@ -524,7 +524,7 @@ async function verifyCurrentGeneration(
     throw new Error('current session generation changed during verification')
   }
   const snapshot = { bytes, identity: after }
-  const generation = decodeCurrentGeneration(snapshot.bytes, compression)
+  const generation = await decodeCurrentGeneration(snapshot.bytes, compression)
   validateStoredEvents(generation.meta, generation.events, { kind: 'jsonl', path })
   if (generation.meta.id !== expectedId) {
     throw new Error(`current session generation contains id "${generation.meta.id}", expected "${expectedId}"`)
@@ -575,10 +575,10 @@ function assertCurrentAssistantStreams(events: readonly SessionEvent[]): void {
   }
 }
 
-function decodeCurrentGeneration(
+async function decodeCurrentGeneration(
   bytes: Buffer,
   compression: JsonlCompression,
-): ReturnType<SessionLogScanner['finish']> {
+): Promise<ReturnType<SessionLogScanner['finish']>> {
   if (compression === 'none') {
     const headerEnd = bytes.indexOf(0x0A)
     if (headerEnd === -1) throw new Error('empty or header-less session log')
@@ -592,12 +592,12 @@ function decodeCurrentGeneration(
   const decoder = createZstdFrameDecoder()
   try {
     const plaintext = decoder.decode(bytes, frames)
-    const header = plaintext.next()
+    const header = await plaintext.next()
     /* v8 ignore next -- a non-empty structural frame list yields once or throws. */
     if (header.done) throw new Error('empty or header-less Zstandard session log')
     assertIndependentHeaderFrame(header.value)
     const scanner = new SessionLogScanner(header.value, 'strict')
-    for (const chunk of plaintext) scanner.write(chunk)
+    for await (const chunk of plaintext) scanner.write(chunk)
     return finishCurrentGenerationScan(scanner)
   } finally {
     decoder.close()

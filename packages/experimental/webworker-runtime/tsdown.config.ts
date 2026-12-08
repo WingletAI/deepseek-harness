@@ -80,11 +80,11 @@ export default defineConfig([{
   fixedExtension: false,
   dts: false,
   clean: false,
-}, {
+}, ...['src/worker.ts', 'src/worker-entry.ts'].map(entry => ({
   // The worker artifact: the host tree's Node-compatibility layer plus the
   // assembly, bundled whole — a worker served from a static URL can fetch no
   // sibling chunk.
-  entry: ['src/worker.ts'],
+  entry: [entry],
   outDir: 'lib',
   format: ['esm'],
   platform: 'browser',
@@ -96,7 +96,7 @@ export default defineConfig([{
   noExternal: [/.*/],
   plugins: [moduleProxyPlugin, shellParserOnlyPlugin, bufferPackagePlugin],
   outputOptions: { inlineDynamicImports: true },
-}, {
+})), {
   // Page half: an ordinary browser ES module the deployment's page imports. It
   // is not a `dsh.client` graph row — it installs the module loader the graph is
   // loaded through, so it cannot be loaded by it. Workspace peers stay external

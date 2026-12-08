@@ -13,8 +13,8 @@ import {
   SessionFormatUnsupportedMigrationError,
   sessionFormatCatalog,
 } from '@deepseek-ai/dsh-session-format-catalog'
-import { readdirSync, type Dirent } from 'node:fs'
-import { open, mkdir, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
+import type { Dirent } from 'node:fs'
+import { open, opendir, mkdir, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { scheduler } from 'node:timers/promises'
@@ -384,7 +384,6 @@ export class JsonlSessionPersistence extends SessionPersistence {
       isUnsupportedMigrationError: (error): error is SessionFormatUnsupportedMigrationError =>
         error instanceof SessionFormatUnsupportedMigrationError,
     }
-    this.assertUsableRoot()
   }
 
   /**
@@ -394,6 +393,19 @@ export class JsonlSessionPersistence extends SessionPersistence {
    */
   private locate(meta: SessionHeader): SessionLocation {
     return { kind: 'jsonl', path: logPath(this.root, meta.cwd, meta.id, this.compression) }
+  }
+
+  /**
+   * Validate that an existing persistence root is a readable directory.
+   * @param root - Configured persistence directory.
+   */
+  static async assertUsableRoot(root: string): Promise<void> {
+    try {
+      const directory = await opendir(root)
+      await directory.close()
+    } catch (error) {
+      if (!isENOENT(error)) throw error
+    }
   }
 
   /**
@@ -1094,7 +1106,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
     try {
       const decodedFrames = decoder.decode(buffer, frames)
       signal?.throwIfAborted()
-      const headerFrame = decodedFrames.next()
+      const headerFrame = await decodedFrames.next()
       signal?.throwIfAborted()
       /* v8 ignore next -- a non-empty structural frame list makes the decoder yield its first frame or throw. */
       if (headerFrame.done) throw new Error('empty or header-less Zstandard session log')
@@ -1102,7 +1114,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
       const scanner = new SessionLogScanner(headerFrame.value)
 
       let remainingFrames = frames.length - 1
-      for (const plaintext of decodedFrames) {
+      for await (const plaintext of decodedFrames) {
         signal?.throwIfAborted()
         scanner.write(plaintext)
         remainingFrames -= 1
@@ -1705,16 +1717,6 @@ export class JsonlSessionPersistence extends SessionPersistence {
     return matches[0]
   }
 
-  /** Require an existing configured root to be a readable directory. */
-  private assertUsableRoot(): void {
-    try {
-      readdirSync(this.root)
-    } catch (error) {
-      if (isENOENT(error)) return
-      throw error
-    }
-  }
-
   /** Reject metadata that does not identify the selected physical log. */
   private async assertStoredIdentity(
     path: string,
@@ -1938,6 +1940,7 @@ export const Config: z<Config> = z.object({
  * @returns resolves when the service is ready.
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
+  await JsonlSessionPersistence.assertUsableRoot(config.root)
   let service!: Fiber
   // Keep this generator synchronous so thenable disposers are registered as functions, not awaited.
   ctx.effect(function* () {

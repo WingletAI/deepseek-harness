@@ -706,7 +706,7 @@ export class MemoryVfs implements Vfs {
     if (this.directories.has(target)) fail('EISDIR', 'open', target)
     if (!this.directories.has(dirname(target))) fail('ENOENT', 'open', target)
     const flag = options?.flag ?? 'w'
-    if (flag.startsWith('wx') && this.files.has(target)) fail('EEXIST', 'open', target)
+    if (flag.includes('x') && this.files.has(target)) fail('EEXIST', 'open', target)
     if (flag.startsWith('a')) {  this.appendFileSync(target, data); return }
     // POSIX open(O_CREAT): the mode applies at creation only; a rewrite keeps
     // the entry's bits.

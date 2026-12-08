@@ -39,6 +39,12 @@ type HeaderRead = (
   position: number | null,
 ) => Promise<{ bytesRead: number; buffer: Buffer }>
 
+async function collectFrames(chunks: Iterable<Buffer> | AsyncIterable<Buffer>): Promise<Buffer[]> {
+  const frames: Buffer[] = []
+  for await (const chunk of chunks) frames.push(Buffer.from(chunk))
+  return frames
+}
+
 async function freshRoot(prefix = 'dsh-jsonl-zstd-'): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), prefix))
   roots.push(root)
@@ -205,14 +211,14 @@ describe('Zstandard frame structure', () => {
     expect((await decompressZstdFrame(first)).toString()).toBe('header\n')
     const decoder = createZstdFrameDecoder()
     try {
-      const plaintext = Array.from(decoder.decode(stream, scanZstdFrames(stream).frames), chunk => Buffer.from(chunk))
+      const plaintext = await collectFrames(decoder.decode(stream, scanZstdFrames(stream).frames))
       expect(Buffer.concat(plaintext).toString()).toBe('header\nevent\n')
     } finally {
       decoder.close()
     }
   })
 
-  it('keeps the public and Node-private synchronous decoders interchangeable', async () => {
+  it('keeps the public and Node-private decoders interchangeable', async () => {
     const frames = [await compressZstdFrame('first\n'), await compressZstdFrame('second\n')]
     const stream = Buffer.concat(frames)
     const ranges = scanZstdFrames(stream).frames
@@ -221,7 +227,7 @@ describe('Zstandard frame structure', () => {
 
     for (const decoder of [new PublicZstdFrameDecoder(), privateDecoder!]) {
       try {
-        const plaintext = Array.from(decoder.decode(stream, ranges), chunk => Buffer.from(chunk))
+        const plaintext = await collectFrames(decoder.decode(stream, ranges))
         expect(plaintext).toHaveLength(2)
         expect(Buffer.concat(plaintext).toString()).toBe('first\nsecond\n')
       } finally {
@@ -250,18 +256,18 @@ describe('Zstandard frame structure', () => {
     for (const create of factories) {
       const interrupted = create()
       const iterator = interrupted.decode(frame, range)
-      expect(iterator.next().value?.toString()).toBe('frame\n')
-      iterator.return()
-      expect(() => Array.from(interrupted.decode(frame, range))).toThrow(/already started/)
+      expect((await iterator.next()).value?.toString()).toBe('frame\n')
+      await iterator.return()
+      await expect(collectFrames(interrupted.decode(frame, range))).rejects.toThrow(/already started/)
       interrupted.close()
 
       const closed = create()
       closed.close()
       closed.close()
-      expect(() => Array.from(closed.decode(frame, range))).toThrow(/closed/)
+      await expect(collectFrames(closed.decode(frame, range))).rejects.toThrow(/closed/)
 
       const invalid = create()
-      expect(() => Array.from(invalid.decode(corrupt, range))).toThrow(/frame at byte 0 failed validation/)
+      await expect(collectFrames(invalid.decode(corrupt, range))).rejects.toThrow(/frame at byte 0 failed validation/)
     }
   })
 
