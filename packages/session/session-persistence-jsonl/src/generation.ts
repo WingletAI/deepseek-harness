@@ -20,10 +20,8 @@ import {
 } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { pipeline, Readable } from 'node:stream'
 import { scheduler } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
-import { constants, createZstdCompress } from 'node:zlib'
 import { validateSessionLog } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { BlockAssembler, expandAssistantStream } from '@deepseek-ai/dsh-llm'
@@ -49,10 +47,6 @@ import {
 const MIGRATION_DECODE_YIELD_INTERVAL_MS = 500
 const MIGRATION_WORK_CHUNK_BYTES = 1024 * 1024
 const MIGRATION_WRITE_CHUNK_BYTES = 4 * 1024 * 1024
-const ZSTD_CHECKSUM_OPTIONS = {
-  chunkSize: MIGRATION_WORK_CHUNK_BYTES,
-  params: { [constants.ZSTD_c_checksumFlag]: 1 },
-}
 
 /** Pure adapter between backend-owned JSONL framing and the format catalog. */
 export interface JsonlGenerationFormatAdapter {
@@ -672,6 +666,7 @@ interface StreamedMigrationStage {
 async function* encodeMigrationRows(
   artifact: SessionFormatArtifact,
   format: JsonlGenerationFormatAdapter,
+  encode: (text: string) => Buffer | Promise<Buffer>,
   signal?: AbortSignal,
 ): AsyncGenerator<Buffer, void, void> {
   signal?.throwIfAborted()
@@ -681,7 +676,7 @@ async function* encodeMigrationRows(
     const line = `${stringifyJson(format.encodeEvent(value), `migrated Session event ${value.seq}`)}\n`
     const lineBytes = Buffer.byteLength(line)
     if (bytes > 0 && bytes + lineBytes > MIGRATION_WORK_CHUNK_BYTES) {
-      yield Buffer.from(lines.join(''))
+      yield await encode(lines.join(''))
       await scheduler.yield()
       signal?.throwIfAborted()
       lines = []
@@ -690,7 +685,7 @@ async function* encodeMigrationRows(
     lines.push(line)
     bytes += lineBytes
   }
-  yield Buffer.from(lines.join(''))
+  yield await encode(lines.join(''))
 }
 
 async function writeMigrationChunks(
@@ -746,22 +741,8 @@ async function writeSyncedTemp(
     const header = Buffer.from(`${stringifyJson(headerValue, 'migrated session header')}\n`)
     await write(compression === 'zstd' ? await compressZstdFrame(header) : header)
     if (artifact.events.length > 0) {
-      const rows = encodeMigrationRows(artifact, format, signal)
-      if (compression === 'none') {
-        await writeMigrationChunks(rows, write)
-      } else {
-        await new Promise<void>((resolve, reject) => {
-          pipeline(
-            Readable.from(rows, { objectMode: false, highWaterMark: MIGRATION_WORK_CHUNK_BYTES }),
-            createZstdCompress(ZSTD_CHECKSUM_OPTIONS),
-            async (source) => { await writeMigrationChunks(source as AsyncIterable<Buffer>, write) },
-            (error: Error | null | undefined) => {
-              if (error instanceof Error) reject(error)
-              else resolve()
-            },
-          )
-        })
-      }
+      const encode = compression === 'zstd' ? compressZstdFrame : (text: string) => Buffer.from(text)
+      await writeMigrationChunks(encodeMigrationRows(artifact, format, encode, signal), write)
     }
     signal?.throwIfAborted()
     await handle.sync()

@@ -4,7 +4,11 @@ import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import type { WorkerOptions } from 'node:worker_threads'
 import type { JsonlCompression } from './format.ts'
-import type { JsonlExpectedPrefix, JsonlVerifiedGeneration } from './generation.ts'
+import {
+  verifyJsonlCurrentGeneration,
+  type JsonlExpectedPrefix,
+  type JsonlVerifiedGeneration,
+} from './generation.ts'
 
 interface VerificationRequest {
   readonly path: string
@@ -18,7 +22,7 @@ type VerificationResponse =
   | { readonly ok: true; readonly result: JsonlVerifiedGeneration }
   | { readonly ok: false; readonly message: string; readonly stack?: string }
 
-/** Process-wide memory bound for full-generation verification isolates. */
+/** Process-wide memory bound for full-generation verification. */
 const MAX_CONCURRENT_VERIFIERS = 2
 
 class VerificationScheduler {
@@ -98,14 +102,14 @@ function workerSpawn(request: VerificationRequest): { readonly entry: string | U
 }
 
 /**
- * Verify one current generation in a fresh Worker Thread.
+ * Verify a current generation in a fresh Worker Thread when the host supports one.
  * @param path - staged or competing current-generation path.
  * @param compression - configured physical encoding.
  * @param expectedId - Session id expected in the decoded header.
  * @param expectedEventCount - exact logical event count expected after decoding.
  * @param expectedPrefix - verified physical prefix; an append tail may be present and is not validated.
  * @param signal - optional cancellation for scheduler wait and Worker execution.
- * @returns the worker's physical identity and digest after its natural zero exit.
+ * @returns the verified physical identity and digest.
  */
 export function verifyCurrentGenerationInWorker(
   path: string,
@@ -139,7 +143,17 @@ function runVerificationWorker(
     ...(expectedPrefix === undefined ? {} : { expectedPrefix }),
   }
   const { entry, options } = workerSpawn(request)
-  const worker = new Worker(entry, options)
+  let worker: Worker
+  try {
+    worker = new Worker(entry, options)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM') throw error
+    return verifyJsonlCurrentGeneration(path, compression, expectedId, expectedEventCount, expectedPrefix)
+      .then((result) => {
+        signal?.throwIfAborted()
+        return result
+      })
+  }
   return new Promise((resolve, reject) => {
     let settled = false
     let success: Extract<VerificationResponse, { ok: true }> | undefined
