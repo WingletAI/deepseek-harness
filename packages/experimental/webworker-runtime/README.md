@@ -43,6 +43,8 @@ For a packaged deployment, pass `sourceMaps: false` to skip the source-map reque
 
 A deployment with a host-owned filesystem can bundle its own Worker entry and call `installWorkerEntry({ mountFileSystem })` from `@deepseek-ai/dsh-experimental-webworker-runtime/src/worker-entry.ts`. The hook runs after image and lazy-archive registration and before the plugin tree boots. The image remains the module and asset source. The returned filesystem supplies the shell and Node compatibility modules and must preserve the image-backed paths those consumers need.
 
+A mount may implement `renameExclusive(from, to)` to move a file atomically without replacing an existing destination. Return `EEXIST` on a collision and `ENOTSUP` when the operation is unavailable. JSONL session publication uses this capability on mounts without hard-link support.
+
 -----
 
 <a id="model-experience"></a>

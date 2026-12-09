@@ -43,6 +43,8 @@ kind: "package-library"
 
 使用宿主文件系统的部署可自行打包 Worker 入口，并从 `@deepseek-ai/dsh-experimental-webworker-runtime/src/worker-entry.ts` 调用 `installWorkerEntry({ mountFileSystem })`。镜像和延迟档案登记完成后、插件树启动前调用该钩子。原始镜像继续提供模块和资源。Shell 和 Node 兼容模块通过返回的文件系统访问文件，宿主须保留这些消费者需要的镜像路径。
 
+挂载点可实现 `renameExclusive(from, to)`，以原子方式移动文件并保护已存在的目标。目标已存在时报 `EEXIST`，不支持该操作时报 `ENOTSUP`。JSONL 会话可借此在不支持硬链接的挂载点发布文件。
+
 -----
 
 <a id="model-experience"></a>
