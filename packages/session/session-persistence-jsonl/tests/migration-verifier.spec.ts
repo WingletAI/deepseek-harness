@@ -2,7 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { setImmediate } from 'node:timers/promises'
 import { verifyCurrentGenerationInWorker } from '../src/migration-verifier.ts'
 
-const state = vi.hoisted(() => ({ workers: [] as unknown[] }))
+const state = vi.hoisted(() => ({
+  workers: [] as unknown[],
+  workerError: undefined as Error | undefined,
+  verifyLocally: vi.fn(),
+}))
+
+vi.mock('../src/generation.ts', () => ({
+  verifyJsonlCurrentGeneration: state.verifyLocally,
+}))
 
 vi.mock('node:worker_threads', () => ({
   Worker: class {
@@ -10,6 +18,7 @@ vi.mock('node:worker_threads', () => ({
     readonly terminate = vi.fn<() => Promise<number>>(() => Promise.resolve(0))
 
     constructor(readonly entry: string | URL, readonly options: unknown) {
+      if (state.workerError !== undefined) throw state.workerError
       state.workers.push(this)
     }
 
@@ -45,9 +54,30 @@ const result = {
 
 afterEach(() => {
   state.workers.length = 0
+  state.workerError = undefined
+  state.verifyLocally.mockReset()
 })
 
 describe('migration verifier Worker lifecycle', () => {
+  it('runs the same verifier when the host cannot create a Worker Thread', async () => {
+    state.workerError = Object.assign(new Error('Worker unavailable'), {
+      code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM',
+    })
+    state.verifyLocally.mockResolvedValue(result)
+    const prefix = { bytes: 3, digest: 'a'.repeat(64) }
+
+    await expect(verifyCurrentGenerationInWorker('/stage', 'zstd', 'session', 2, prefix)).resolves.toBe(result)
+    expect(state.verifyLocally).toHaveBeenCalledExactlyOnceWith('/stage', 'zstd', 'session', 2, prefix)
+    expect(state.workers).toHaveLength(0)
+  })
+
+  it('propagates unexpected Worker construction failures', async () => {
+    state.workerError = Object.assign(new Error('Worker out of memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' })
+
+    await expect(verifyCurrentGenerationInWorker('/stage', 'zstd', 'session', 2)).rejects.toBe(state.workerError)
+    expect(state.verifyLocally).not.toHaveBeenCalled()
+  })
+
   it('retains a valid response until natural exit without terminating the Worker', async () => {
     const expectedPrefix = { bytes: 3, digest: 'a'.repeat(64) }
     const verification = verifyCurrentGenerationInWorker('/stage', 'none', 'session', 2, expectedPrefix)
