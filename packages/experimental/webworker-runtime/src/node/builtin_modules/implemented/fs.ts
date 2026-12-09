@@ -928,6 +928,20 @@ export function opendirSync(path: PathArg): Dir {
 }
 
 /**
+ * Move a file without replacement on a host mount that supports this operation.
+ * @param from - source path
+ * @param to - destination path
+ */
+export async function renameExclusive(from: PathArg, to: PathArg): Promise<void> {
+  const fileSystem = vfs()
+  const path = asPath(from)
+  if (fileSystem.renameExclusive === undefined) {
+    throw Object.assign(new Error(`ENOTSUP: renameExclusive, '${path}'`), { code: 'ENOTSUP' })
+  }
+  await fileSystem.renameExclusive(path, asPath(to))
+}
+
+/**
  * Promise face (`node:fs/promises`) over the same VFS. Each member answers the
  * union the VFS produces rather than Node's encoding-dependent overloads, so the
  * check here is that every name is a real `node:fs/promises` export.

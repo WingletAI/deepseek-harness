@@ -10,7 +10,6 @@
 import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-format-catalog/message-projections'
 import { createHash, randomBytes } from 'node:crypto'
 import {
-  link as fsLink,
   lstat as fsLstat,
   open as fsOpen,
   readFile as fsReadFile,
@@ -38,6 +37,7 @@ import { validateStoredEvents } from '@deepseek-ai/dsh-session-persistence'
 import type { JsonlCompression } from './format.ts'
 import { generationLogFilename, logSuffix, SessionLogScanner } from './format.ts'
 import { publishNewFileWin32 } from './win32.ts'
+import { publishSyncedFilePosix } from './publication.ts'
 import {
   compressZstdFrame,
   createZstdFrameDecoder,
@@ -219,7 +219,7 @@ const defaultFileSystem: GenerationFileSystem = {
   readdir: path => fsReaddir(path),
   stat: path => fsStat(path, { bigint: true }),
   lstat: path => fsLstat(path),
-  link: fsLink,
+  link: publishSyncedFilePosix,
   rm: path => fsRm(path, { force: true }),
 }
 

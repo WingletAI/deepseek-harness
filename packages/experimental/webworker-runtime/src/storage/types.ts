@@ -253,6 +253,11 @@ export interface Vfs {
   needsAsyncAccess?(path: string): boolean
   /** Notifications for host-owned paths, independent of image mutations. */
   subscribeChanges?(listener: (change: VfsFileChange) => void): () => void
+  /**
+   * Atomically move a file within one mount. Reject with EEXIST without changing
+   * either path if the destination exists, or with ENOTSUP when unavailable.
+   */
+  renameExclusive?(from: string, to: string): Promise<void>
   readonly promises: {
     readFile(path: string, options?: VfsReadOptions): Promise<string | Uint8Array>
     writeFile(path: string, data: string | Uint8Array, options?: VfsWriteOptions): Promise<void>
